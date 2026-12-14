@@ -155,7 +155,7 @@ def main() -> None:
 
     solved = errors = done = 0
     tasks = select(args)
-    with args.out.open("x") as out, ThreadPoolExecutor(args.concurrency) as pool:
+    with args.out.open("w") as out, ThreadPoolExecutor(args.concurrency) as pool:
         jobs = [(t, s) for t in tasks for s in range(args.samples)]
         if args.by_round:  # every task once before any second attempt, so a cut run still covers them all
             jobs.sort(key=lambda job: job[1])

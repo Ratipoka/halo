@@ -74,7 +74,7 @@ result:
   value: 59.4
   repeats: 3
   seed: 42
-  conditions: "92 held-out theorems split by program file, 3 attempts each per side (133/276 base, 164/276 trained), up to 8 turns, 6000 output tokens a turn, 16000 an attempt, temperature 1.0, top_p 0.95, top_k 20 (model defaults), bf16, H200, vLLM 0.32.0 on the merged model, Lean 4.36.0. seed is the training seed; the evaluation was not seeded. The eval command needs a vLLM server serving the model under the name model, and Lean 4.36.0 on PATH."
+  conditions: "92 held-out theorems split by program file, 3 attempts each per side (133/276 base, 164/276 trained). repeats counts these 3 attempts per theorem within one evaluation run per model, not 3 separately seeded runs. Up to 8 turns, 6000 output tokens a turn, 16000 an attempt, temperature 1.0, top_p 0.95, top_k 20 (model defaults), bf16, H200, vLLM 0.32.0 on the merged model, Lean 4.36.0. seed is the training seed; the evaluation was not seeded. The eval command needs a vLLM server serving the model under the name model, and Lean 4.36.0 on PATH."
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
@@ -127,7 +127,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: "Modal: the trainer and vLLM image (competition/modal_image.py), the mining pass on one H200 and one B200, training up to step 24 on two B200s, and the evaluations of the base model and the step 20 checkpoint. Steps 21 to 40 and the final evaluation ran on Hugging Face Jobs."          # which partner platforms you used, and for what
+  used: "Modal: the trainer and vLLM image (competition/modal_image.py), the mining pass on one H200 and one B200, the training steps 1 to 20 the final model builds on, on two B200s (the Modal run went further, and those later steps were discarded), and the evaluations of the base model and the step 20 checkpoint. Training was then continued from the step 20 checkpoint to step 40, and evaluated, on Hugging Face Jobs."          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
