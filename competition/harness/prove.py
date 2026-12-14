@@ -35,7 +35,7 @@ TOOL = {
 FEEDBACK_CHARS = 4000
 
 
-def chat(args: argparse.Namespace, messages: list[dict]) -> dict:
+def chat(args: argparse.Namespace, messages: list[dict], seed: int | None) -> dict:
     body = {
         "model": args.model,
         "messages": messages,
@@ -43,6 +43,8 @@ def chat(args: argparse.Namespace, messages: list[dict]) -> dict:
         "temperature": args.temperature,
         "max_tokens": args.max_tokens,
     }
+    if seed is not None:
+        body["seed"] = seed
     request = urllib.request.Request(
         f"{args.base_url}/chat/completions",
         data=json.dumps(body).encode(),
@@ -71,6 +73,8 @@ def drop_old_turns(messages: list[dict]) -> list[dict]:
 
 def attempt(args: argparse.Namespace, task: dict, sample: int) -> dict:
     statement = task["statement"]
+    # Attempts differ by their seed: one shared seed would repeat the same attempt.
+    seed = None if args.seed is None else args.seed * 1000 + sample
     messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": task["prompt"]}]
     episode = {"problem": task["id"], "sample": sample, "solved": False, "turns": 0, "tokens": 0, "error": None}
     # `messages` is what the server sees; the transcript keeps every turn.
@@ -78,7 +82,7 @@ def attempt(args: argparse.Namespace, task: dict, sample: int) -> dict:
     try:
         for turn in range(1, args.max_turns + 1):
             try:
-                reply = chat(args, messages)
+                reply = chat(args, messages, seed)
             except urllib.error.HTTPError as error:
                 # llama-server answers 500 when a reply runs out of tokens inside its tool call: sample again.
                 body = error.read().decode(errors="replace")
@@ -137,6 +141,7 @@ def main() -> None:
     parser.add_argument("--tasks", type=Path, required=True, help="JSONL written by tasks.py")
     parser.add_argument("--spread", type=int, help="N tasks spread evenly across difficulty")
     parser.add_argument("--out", type=Path, required=True, help="JSONL, one transcript per episode")
+    parser.add_argument("--by-round", action="store_true")
     parser.add_argument("--samples", type=int, default=1)
     parser.add_argument("--concurrency", type=int, default=2)
     parser.add_argument("--max-turns", type=int, default=40)
@@ -144,13 +149,17 @@ def main() -> None:
     parser.add_argument("--max-tokens", type=int, default=12000, help="per turn, reasoning included")
     parser.add_argument("--episode-tokens", type=int, help="end an episode once it has generated this many")
     parser.add_argument("--temperature", type=float, default=0.7)
+    parser.add_argument("--seed", type=int, help="sampling seed of the run; unset: the server draws")
     parser.add_argument("--request-timeout", type=float, default=1800)
     args = parser.parse_args()
 
     solved = errors = done = 0
     tasks = select(args)
     with args.out.open("x") as out, ThreadPoolExecutor(args.concurrency) as pool:
-        episodes = [pool.submit(attempt, args, t, s) for t in tasks for s in range(args.samples)]
+        jobs = [(t, s) for t in tasks for s in range(args.samples)]
+        if args.by_round:  # every task once before any second attempt, so a cut run still covers them all
+            jobs.sort(key=lambda job: job[1])
+        episodes = [pool.submit(attempt, args, t, s) for t, s in jobs]
         for future in as_completed(episodes):
             episode = future.result()
             out.write(json.dumps(episode) + "\n")

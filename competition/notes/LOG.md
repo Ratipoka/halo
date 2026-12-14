@@ -94,3 +94,126 @@ masked trajectories at most 2.5%; entropy 0.28 to 0.51. Phase times of step 1: r
 scoring 168 s, loss forward 163 s, micro-steps 348 s.
 
 Spend (Modal billing summary, 08:55): $85.11.
+
+goedel-lean-6, step 16 (11:45): held-out 13/48 = 27.1% (before training 19/48, step 8 16/48). Share proved on
+training tasks, steps 9 to 16: 0.78, 0.89, 0.66, 0.58, 0.39, 0.45, 0.55, 0.47. Turns per attempt rose from
+about 4 to 5.5. No update skipped, no trajectory masked, entropy 0.30. Spend: $120.91.
+
+goedel-lean-6 stopped at 11:52 (on the user's decision). Final comparison, both models served by vLLM with
+the training chat template on all 92 held-out tasks, 3 attempts each, training budgets (8 turns, 6,000
+tokens per turn, 16,000 per episode, temperature 1.0):
+
+    modal run competition/modal_image.py::merge --checkpoint /mnt/halo/runs/goedel-lean-6/checkpoint-15 --name goedel-lean-6-step15
+    modal run competition/modal_image.py::evaluate --model <model> --name <final-base|final-step15> \
+        --split eval --spread 0 --samples 3 --max-turns 8 --max-tokens 6000 --episode-tokens 16000 --temperature 1.0
+
+### Result (12:38): the trained adapter is worse than the base model
+
+| Model | Attempts proved (92 held-out x 3) | Theorems proved at least once | Turns | Tokens per attempt |
+| --- | --- | --- | --- | --- |
+| Goedel-Prover-V3 | 133/276 = 48.2% | 53/92 | 5.31 | 7,475 |
+| + step-15 adapter (goedel-lean-6, lr 3e-4) | 97/276 = 35.1% | 40/92 | 5.62 | 9,087 |
+
+Per theorem: 22 worse, 0 better; difference -13.0 points, 95% bootstrap interval over theorems -18.5 to -8.0.
+No server errors. Transcripts: `notes/baselines/final-{base,step15}.jsonl.gz`. The learning rate (3e-4) is the
+suspected cause; not tested. Spend (Modal billing summary): $130.37.
+
+### Full mining pass, one B200 and one H200 (13:24, bf16, Goedel)
+
+`modal run --detach competition/modal_image.py::mine_h200` and `::mine_b200` (task split: `rl/split_mining.py`,
+8 attempts per theorem, training budgets). Before mining, each runs `vllm bench serve` with random prompts,
+2,000 tokens in and 400 out. Output tokens/s:
+
+| Concurrency | H200 | B200 |
+| --- | --- | --- |
+| 64 | 1,287 | 2,108 |
+| 128 | 1,511 | 2,552 |
+| 256 | 1,452 | 2,818 |
+| 512 | 1,431 | 2,617 |
+
+Modal GPU rates: H200 $4.99/h, B200 $7.49/h; with 32 cores and 64 GiB about $7.0 and $9.5/h. Best against
+best: B200 1.86x the H200, about $0.94 against $1.29 per million output tokens.
+
+Result: both stopped by the 90-minute cap (14:54). 2,511 of 3,072 attempts (H200 1,688 of 2,000, B200 823 of
+1,072), 296 theorems with all 8 attempts, no server errors. Spend for the step: about $23.7 (metered total
+$154.10). Per theorem counts: `data/tasks/mining8.jsonl`; transcripts `notes/baselines/full-mine-*.jsonl.gz`.
+
+| Of 384 training theorems | all 8 proved | mixed | none of 8 | not finished |
+| --- | --- | --- | --- | --- |
+| Count | 147 | 109 | 47 | 81 |
+
+The old one-attempt filter's 124 theorems: 57 all proved, 54 mixed, 1 none, 12 unfinished; the 260 it left
+out held 55 mixed ones.
+
+Mean output tokens/s during real mining (not comparable: the B200 had the hard theorems, with about twice the
+prompt tokens per second): H200 1,555 at 128 requests, B200 1,821 at 256. The KV cache was full on both
+after the first quarter hour; on the B200 only about 170 of the 256 requests ran at once, the rest waited.
+
+## Run 2: goedel-mixed-1 (two B200s, launched 16:18)
+
+    python3 -I competition/rl/select_mixed.py     # 109 mixed theorems -> data/tasks/train_mixed.jsonl
+    modal run competition/modal_image.py::check --config goedel-lora-mixed.yaml --train-set train_mixed
+    modal run --detach competition/modal_image.py::train_b200
+
+Config `rl/goedel-lora-mixed.yaml` (seed 42). Against goedel-lean-6: trains only on theorems the base model
+proves in 1 to 7 of 8 attempts; learning rate 1e-4 (was 3e-4), 3 warmup steps; held-out eval before training
+and every 8 steps, one attempt on each of the 92 held-out theorems.
+(A first launch at 16:18 failed at startup: packed micro-batches require `per_device_eval_batch_size: 1`.) Container limit 3.25 h (about $57).
+Checkpoints every 5 steps under `runs/goedel-mixed-1` on the Modal volume.
+
+The second launch (16:25, app ap-ARoKnUcxgBVbvNwj04hMZk) runs. Weight-sync parity probe 0.000 nats.
+Before training: **30 of 92 held-out theorems proved (32.6%)**, the environment's eval, one attempt each.
+Step 1: about 13 minutes without the eval (rollout wait 213 s, no-grad 142 s, loss forward 143 s,
+micro-steps 301 s), share proved 0.39. On two H200s the same phases of goedel-lean-6 step 1 took 323, 168,
+163 and 348 s: on the trainer's side the B200 is only about 15% faster, at 1.5 times the GPU price.
+
+Step 8 (18:06): **held-out 37 of 92 (40.2%)**, from 30 of 92 before training. Same prompts: 8 newly proved, 1
+lost (exact McNemar p = 0.039, one attempt each, so to be confirmed). Turns per eval episode 4.3 -> 3.6.
+Share of training attempts proved, steps 1 to 8: 0.39, 0.39, 0.30, 0.22, 0.28, 0.14, 0.41, 0.39 (different
+theorems each step). No masked trajectory; entropy 0.48 to 0.61. Steps 2 to 8 took about 8 minutes each.
+
+Run ended at 20:45 on the 3.25 h container limit, during step 25. Step 16: **held-out 42 of 92 (45.7%)**;
+against the start, 12 newly proved, 0 lost (exact McNemar p < 0.001, one attempt each). Turns per eval
+episode 4.35 -> 3.61 -> 3.37. Share of training attempts proved, steps 9 to 24: 0.36, 0.52, 0.30, 0.38,
+0.23, 0.34, 0.47, 0.61, 0.27, 0.64, 0.48, 0.56, 0.67, 0.34, 0.63, 0.52. No masked trajectory, entropy 0.43
+to 0.63. Checkpoints 10, 15, 20 on the volume (the last is step 20; steps 21 to 24 are lost). Spend: about
+$60 (metered total $214.03). Log and curve: `notes/goedel-mixed-1.log.gz`, `notes/curve-goedel-mixed-1.{csv,png}`.
+
+### Confirmation eval of goedel-mixed-1 step 20 (23:12 to 23:45, one B200)
+
+    modal run --detach competition/modal_image.py::merge --checkpoint /mnt/halo/runs/goedel-mixed-1/checkpoint-20 \
+        --name goedel-mixed-1-step20 --then-evaluate
+
+92 held-out theorems, 4 attempts each, training budgets, temperature 1.0, vLLM, merged model, against the base
+model's earlier 3 attempts (same harness, H200): **215/368 = 58.4% against 133/276 = 48.2%**; theorems proved
+at least once 65 against 53; per theorem 28 better, 4 worse, 60 equal; difference +10.2 points (95% bootstrap
+over theorems +5.7 to +15.2). No errors. Spend about $4.6 (metered $218.65).
+Transcripts: `notes/baselines/confirm-goedel-mixed-1-step20.jsonl.gz`.
+
+### Continuing on Hugging Face Jobs (`competition/hf_job.py`, h200x2)
+
+Two test jobs (23:22, 23:38) failed when Halo's 128 rollout actors started: `pthread_create failed`, also
+with the job limited to 46 of the 192 CPUs it sees. Third test with 64 actors.
+Third test (23:48, `--rollout_actor_budget=64 --max_concurrent_rollouts=64 --eval_rollout_batch_size=64`): passed.
+The job reached about 4,200 threads with 64 actors starting (cap not reported by the container). Setup about 7
+minutes; resumed from checkpoint-20, weight-sync parity 0.000 nats, step 21 finished at 00:14: share proved
+0.72, lr 1e-4; no-grad 177 s, loss forward 154 s, micro-steps 329 s (about 11 minutes of trainer work a step).
+checkpoint-21 saved to the bucket at about 00:31. The end-of-training held-out eval (92 theorems, 64 actors)
+took 1,097 s and scored 0.419 (step 16 on B200: 0.457; one attempt each, within noise). Test job closed 00:33.
+
+Run 3 on HF (job 6b1f2da583f78225c4a38b3e, got its GPUs 00:53): resumed at step 21 at 01:02, weight-sync parity
+0.000 nats. Note: `--eval_steps=32` did not apply; on resume the trainer keeps `eval_steps: 8` from
+`trainer_state.json` (it warns). Evals run at 24, 32, 40, about 18 minutes each; left as is.
+Step 24 held-out (in-training setup): 0.444 (step 16: 0.457, step 21: 0.419). Checkpoint-25 saved.
+
+### Night run result (06:00)
+
+Training stopped by the job at 05:30 at step 43; checkpoints 25, 30, 35, 40 saved (41 to 43 not). In-training
+held-out: 0.444 (24), 0.468 (32), 0.460 (40). Final eval of **checkpoint-40** in the same job (merge, one vLLM
+per H200, 92 theorems x 4, the confirmation settings): **221/368 = 60.1%**, 64 of 92 theorems at least once, no
+errors. Against the base (133/276): +11.9 points (95% bootstrap +6.7 to +17.5), 26 better, 5 worse, 61 equal.
+Against step 20 (215/368): +1.6 points (-1.9 to +5.2). Job completed 06:00; HF spend about $63 estimated from
+run times at $10/h (tests included).
+Files: `notes/baselines/final-goedel-mixed-1-step40.jsonl.gz`, `notes/goedel-mixed-1-hf.log.gz`,
+`notes/curve-goedel-mixed-1-all.csv`, `notes/curve-goedel-mixed-1.png` (steps 1 to 20 from the Modal run,
+21 to 43 from the HF job).

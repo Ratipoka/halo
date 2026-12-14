@@ -7,6 +7,7 @@ The vLLM steps repeat Dockerfile.vllm (release tag) inside a virtualenv; its ver
 
 import json
 import os
+import re
 import subprocess
 import time
 import urllib.request
@@ -42,10 +43,10 @@ def in_venv(command: str) -> str:
     return f"env -u LD_LIBRARY_PATH {exports} {command}"
 
 
-def build_image() -> modal.Image:
-    """The image of both stacks; `competition/` is mounted at /root/competition when a function starts."""
+def build_image(arch: str = "hopper") -> modal.Image:
+    """The image of both stacks on Halo's `arch` base; `competition/` is mounted at /root/competition at start."""
     image = (
-        modal.Image.from_registry("public.ecr.aws/whitecircle/halo:hopper-1.3.0")
+        modal.Image.from_registry(f"public.ecr.aws/whitecircle/halo:{arch}-1.3.0")
         .entrypoint([])
         .run_commands(
             f"uv venv {VENV} --python $(command -v python)",
@@ -80,15 +81,21 @@ def build_image() -> modal.Image:
     )
     # The trainer's Triton only: the image's version computes wrong gradients for the gated linear attention of
     # Qwen3.5-family models on Hopper (fla-org/flash-linear-attention#640), and FLA refuses to run on it.
-    return image.run_commands("uv pip install --system --no-deps triton==3.7.1")
+    return image.run_commands("uv pip install --system --no-deps triton==3.7.1") if arch == "hopper" else image
 
 
 app = modal.App("halo-lean")
-image = (
-    build_image().add_local_dir(REPO / "competition", "/root/competition", ignore=["**/__pycache__/**", "notes/**"])
-    if modal.is_local()
-    else modal.Image.debian_slim()
-)
+
+
+def with_competition(arch: str) -> modal.Image:
+    if not modal.is_local():
+        return modal.Image.debian_slim()
+    ignore = ["**/__pycache__/**", "notes/**"]
+    return build_image(arch).add_local_dir(REPO / "competition", "/root/competition", ignore=ignore)
+
+
+image = with_competition("hopper")
+blackwell_image = with_competition("blackwell")
 volume = modal.Volume.from_name("halo-lean", create_if_missing=True, version=2)
 secrets = [modal.Secret.from_name("huggingface-secret")]
 
@@ -191,6 +198,13 @@ def evaluate(
     model: str, name: str, spread: int = 48, samples: int = 1, max_turns: int = 12, split: str = "eval",
     shard: int = 0, shards: int = 1, max_tokens: int = 16000, episode_tokens: int = 0, temperature: float = 0.7,
 ) -> None:  # fmt: skip
+    prove_split(model, name, spread, samples, max_turns, split, shard, shards, max_tokens, episode_tokens, temperature)
+
+
+def prove_split(
+    model: str, name: str, spread: int, samples: int, max_turns: int, split: str, shard: int, shards: int,
+    max_tokens: int, episode_tokens: int, temperature: float, concurrency: int = 48,
+) -> None:  # fmt: skip
     """Solve rate of `model` on one shard of a task split, served by vLLM on one GPU. `spread=0` runs every task."""
     lines = (Path("/root/competition/data/tasks") / f"{split}.jsonl").read_text().splitlines()
     tasks = Path("/tmp/tasks.jsonl")
@@ -206,34 +220,36 @@ def evaluate(
     out = Path("/mnt/halo/eval")
     out.mkdir(parents=True, exist_ok=True)
     try:
-        subprocess.run(
+        prover = subprocess.Popen(
             [
                 "python", "-B", "prove.py", "--base-url", "http://localhost:8000/v1", "--model", "model",
-                "--tasks", str(tasks), "--out", str(out / f"{name}.jsonl"),
-                "--spread", str(spread), "--samples", str(samples), "--concurrency", "48",
+                "--tasks", str(tasks), "--out", str(out / f"{name}.jsonl"), "--by-round",
+                "--spread", str(spread), "--samples", str(samples), "--concurrency", str(concurrency),
                 "--max-turns", str(max_turns), "--max-tokens", str(max_tokens), "--context", "131072",
                 "--episode-tokens", str(episode_tokens), "--temperature", str(temperature),
             ],
             cwd="/root/competition/harness",
             env=os.environ | {"PATH": LEAN_PATH},
-            check=True,
         )  # fmt: skip
+        while prover.poll() is None:
+            time.sleep(30)
+            volume.commit()
+        if prover.returncode:
+            raise RuntimeError(f"prove.py exited with status {prover.returncode}")
     finally:
         server.terminate()
         volume.commit()
 
 
-def write_dataset(folder: str) -> None:
-    subprocess.run(["python", "-B", "/root/competition/rl/dataset.py", folder], check=True)
+def write_dataset(folder: str, train_set: str = "train_rl") -> None:
+    subprocess.run(["python", "-B", "/root/competition/rl/dataset.py", folder, train_set], check=True)
 
 
-@app.function(image=image, gpu="H200:2", cpu=32, memory=131072, volumes={"/mnt/halo": volume}, secrets=secrets,
-              timeout=8 * 3600, max_containers=1)  # fmt: skip
-def train(config: str = "goedel-lora.yaml", overrides: str = "", run: str = "run1") -> None:
+def run_training(config: str, overrides: str, run: str, train_set: str) -> None:
     """Multi-turn GRPO: the trainer on GPU 0, vLLM on GPU 1. `overrides` are `--key=value` words."""
     rl = Path("/root/competition/rl")
     settings = dict(line.split(": ", 1) for line in (rl / config).read_text().splitlines() if line.startswith("model"))
-    write_dataset("/tmp/lean-tasks")
+    write_dataset("/tmp/lean-tasks", train_set)
     out = Path("/mnt/halo/runs") / run
     out.mkdir(parents=True, exist_ok=True)
     server = start_vllm(
@@ -279,9 +295,9 @@ def train(config: str = "goedel-lora.yaml", overrides: str = "", run: str = "run
 
 
 @app.function(image=image, cpu=8, memory=32768, volumes={"/mnt/halo": volume}, secrets=secrets, timeout=900)
-def check(config: str = "goedel-lora.yaml") -> None:
+def check(config: str = "goedel-lora.yaml", train_set: str = "train_rl") -> None:
     """The training run's config, template and environment, tried on CPU."""
-    write_dataset("/tmp/lean-tasks")
+    write_dataset("/tmp/lean-tasks", train_set)
     env = os.environ | TRAINER_ENV | {"PATH": LEAN_PATH}
     env["PYTHONPATH"] = "/root/competition/rl:/root/competition/harness:/workspace"
     rl = "/root/competition/rl"
@@ -289,7 +305,7 @@ def check(config: str = "goedel-lora.yaml") -> None:
 
 
 @app.function(image=image, cpu=16, memory=131072, volumes={"/mnt/halo": volume}, secrets=secrets, timeout=3600)
-def merge(checkpoint: str, name: str) -> None:
+def merge(checkpoint: str, name: str, then_evaluate: bool = False) -> None:
     """Folds a training checkpoint's LoRA adapter into its base model, at /mnt/halo/merged/{name} (CPU)."""
     out = f"/mnt/halo/merged/{name}"
     subprocess.run(
@@ -298,6 +314,109 @@ def merge(checkpoint: str, name: str) -> None:
         cwd="/workspace", env=os.environ | TRAINER_ENV, check=True,
     )  # fmt: skip
     volume.commit()
+    if then_evaluate:
+        evaluate_b200.spawn(out, f"confirm-{name}")
+
+
+# 75 minutes of one B200 is about $11; a run on schedule takes about half.
+@app.function(image=blackwell_image, gpu="B200", cpu=16, memory=65536, volumes={"/mnt/halo": volume},
+              secrets=secrets, timeout=4500, max_containers=1)  # fmt: skip
+def evaluate_b200(model: str, name: str, samples: int = 4) -> None:
+    """The 92 held-out theorems under the training budgets, `samples` attempts each."""
+    prove_split(model, name, 0, samples, 8, "eval", 0, 1, 6000, 16000, 1.0, concurrency=128)
+
+
+@app.function(image=image, gpu="H200:2", cpu=32, memory=131072, volumes={"/mnt/halo": volume}, secrets=secrets,
+              timeout=8 * 3600, max_containers=1)  # fmt: skip
+def train(
+    config: str = "goedel-lora.yaml", overrides: str = "", run: str = "run1", train_set: str = "train_rl"
+) -> None:
+    run_training(config, overrides, run, train_set)
+
+
+# The timeout is the budget: 3.25 hours of two B200s is about $57.
+@app.function(image=blackwell_image, gpu="B200:2", cpu=32, memory=131072, volumes={"/mnt/halo": volume},
+              secrets=secrets, timeout=11700, max_containers=1)  # fmt: skip
+def train_b200(
+    config: str = "goedel-lora-mixed.yaml", overrides: str = "", run: str = "goedel-mixed-1",
+    train_set: str = "train_mixed",
+) -> None:  # fmt: skip
+    run_training(config, overrides, run, train_set)
+
+
+MINED_MODEL = "PrincetonPLI/Goedel-Prover-V3"
+
+
+def bench(gpu: str, levels: tuple[int, ...] = (64, 128, 256, 512)) -> int:
+    """Output tokens/s of the running server on 2,000-in, 400-out random prompts at each concurrency. Returns the
+    smallest level within 5% of the fastest, or 128 if no level reported."""
+    env = VLLM_ENV | {"HOME": os.environ.get("HOME", "/root"), "HF_HOME": "/mnt/halo/hf"}
+    speeds = {}
+    for level in levels:
+        run = subprocess.run(
+            [f"{VENV}/bin/vllm", "bench", "serve", "--backend", "openai", "--endpoint", "/v1/completions",
+             "--base-url", "http://localhost:8000", "--model", "model", "--tokenizer", MINED_MODEL,
+             "--dataset-name", "random", "--random-input-len", "2000", "--random-output-len", "400",
+             "--ignore-eos", "--num-prompts", str(max(2 * level, 128)), "--max-concurrency", str(level),
+             "--seed", str(level)],
+            env=env, capture_output=True, text=True,
+        )  # fmt: skip
+        found = re.search(r"Output token throughput \(tok/s\):\s+([0-9.]+)", run.stdout)
+        if found is None:
+            print(f"BENCH {gpu} concurrency={level} failed: {(run.stdout + run.stderr)[-1500:]}", flush=True)
+            continue
+        speeds[level] = float(found[1])
+        print(f"BENCH {gpu} concurrency={level} output_tok_s={speeds[level]:.0f}", flush=True)
+    return min((c for c, s in speeds.items() if s >= 0.95 * max(speeds.values())), default=128)
+
+
+def mine(gpu: str, samples: int) -> None:
+    """Speed sweep, then `samples` attempts at each task of data/tasks/mine_{gpu}.jsonl under the training budgets."""
+    server = start_vllm(
+        MINED_MODEL,
+        "--tool-call-parser", "qwen3_xml", "--enable-auto-tool-choice", "--reasoning-parser", "qwen3",
+        "--max-model-len", "131072", "--gpu-memory-utilization", "0.93", "--enable-prefix-caching",
+        "--max-num-seqs", "512", "--served-model-name", "model",
+        "--chat-template", "/workspace/jinja-templates/qwen3/qwen3.8-reasoning-effort.jinja",
+        gpu="0",
+    )  # fmt: skip
+    out = Path("/mnt/halo/mine")
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        concurrency = bench(gpu)
+        print(f"MINE {gpu} concurrency={concurrency}", flush=True)
+        prover = subprocess.Popen(
+            [
+                "python", "-B", "prove.py", "--base-url", "http://localhost:8000/v1", "--model", "model",
+                "--tasks", f"/root/competition/data/tasks/mine_{gpu}.jsonl",
+                "--out", str(out / f"{gpu}-{int(time.time())}.jsonl"), "--samples", str(samples),
+                "--concurrency", str(concurrency), "--max-turns", "8", "--max-tokens", "6000",
+                "--episode-tokens", "16000", "--context", "131072", "--temperature", "1.0",
+            ],
+            cwd="/root/competition/harness",
+            env=os.environ | {"PATH": LEAN_PATH},
+        )  # fmt: skip
+        while prover.poll() is None:
+            time.sleep(60)
+            volume.commit()
+        if prover.returncode:
+            raise RuntimeError(f"prove.py exited with status {prover.returncode}")
+    finally:
+        server.terminate()
+        volume.commit()
+
+
+# 90 minutes of one of each costs under $25.
+@app.function(image=image, gpu="H200", cpu=32, memory=65536, volumes={"/mnt/halo": volume}, secrets=secrets,
+              timeout=5400, max_containers=1)  # fmt: skip
+def mine_h200(samples: int = 8) -> None:
+    mine("h200", samples)
+
+
+@app.function(image=blackwell_image, gpu="B200", cpu=32, memory=65536, volumes={"/mnt/halo": volume},
+              secrets=secrets, timeout=5400, max_containers=1)  # fmt: skip
+def mine_b200(samples: int = 8) -> None:
+    mine("b200", samples)
 
 
 @app.local_entrypoint()

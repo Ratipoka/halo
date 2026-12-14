@@ -1,0 +1,89 @@
+# Run 2: multi-turn GRPO on the 109 theorems the base model sometimes proves (rl/select_mixed.py), two B200s:
+# the trainer's LoRA adapters on one, vLLM on the other. Launched by competition/modal_image.py::train_b200.
+
+model_name_or_path: PrincetonPLI/Goedel-Prover-V3
+model_revision: a3c768ef80fa584bee63777bc68eecaf6c0858ca
+model_name: PrincetonPLI/Goedel-Prover-V3
+chat_template: jinja-templates/qwen3/qwen3.8-reasoning-effort.jinja
+force_chat_template: true
+attn_implementation: flash_attention_2
+
+use_peft: true
+lora_r: 32
+lora_alpha: 64
+lora_target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+
+environment_type: lean
+max_turns: 8
+environment_kwargs:
+  max_length_cutoff_recoveries: 1
+rewards:
+  - source: environment
+
+dataset:
+- /tmp/lean-tasks
+context_fields: [statement, target, assumed]
+max_prompt_length: null
+
+rollout_server_url: "http://localhost:8000"
+rollout_group_port: 51216
+rollout_connection_timeout: 300.0
+request_timeout: 1100.0
+episode_timeout: 2400
+max_retries: 1
+rollout_actor_budget: 128
+max_concurrent_rollouts: 96
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_max_tokens: 6000            # per turn
+rollout_max_episode_tokens: 16000    # over the episode: 90% of the base model's solved attempts needed under 12k
+rollout_stop_tokens: ["<|im_start|>"]
+enable_prefetch: true
+
+num_generations: 8
+use_chunked_grpo_logprobs: true
+packed_microbatch_tokens: 32768
+max_train_row_tokens: 64000
+loss_type: dapo
+beta: 0.0
+num_iterations: 1
+epsilon: 0.2
+isr_geo_band_min: 0.95
+isr_geo_band_max: 1.05
+isr_veto_min: 1.0e-4
+isr_opsm_delta: 0.05
+skip_update_masked_frac: 0.4
+scale_rewards: batch
+scale_rewards_std_floor: 0.2
+drop_degenerate_groups: true
+balance_token_mass: true
+top_entropy_quantile: 1.0
+mask_truncated_completions: false
+
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+gradient_accumulation_steps: 64   # 8 theorems x 8 attempts = 64 episodes a step
+max_steps: 60
+learning_rate: 1.0e-04     # 2.5e-5 barely moved the weights, 3e-4 lowered the held-out score
+lr_scheduler_type: constant_with_warmup
+warmup_steps: 3
+gradient_checkpointing: true
+fp32_grad_reduce: true
+seed: 42
+
+output_dir: /mnt/halo/runs/goedel-mixed
+save_strategy: steps
+save_steps: 5
+save_total_limit: 3
+resume_from_checkpoint: true
+
+eval_strategy: steps
+eval_steps: 8
+eval_on_start: true
+num_generations_eval: 1     # all 92 held-out tasks, one attempt each
+eval_rollout_batch_size: 96
+
+logging_steps: 1
+log_phase_times: true
+logging_first_step: true
+report_to: []

@@ -53,7 +53,8 @@ async def main(config: str) -> None:
 
     # A file-level proof must earn 1 through the tool, the untouched statement 0.
     proofs = Path("/root/competition/data/examples/proofs")
-    row = next(r for r in rows if r["target"] == "euclidGcd_dvd_left")
+    tasks = Path("/root/competition/data/tasks/train.jsonl").read_text().splitlines()
+    row = next(r for r in map(json.loads, tasks) if r["target"] == "euclidGcd_dvd_left")
     for code, expected in ((proofs.joinpath("06-euclid-gcd.lean").read_text(), 1.0), (row["statement"], 0.0)):
         ids, _ = await env.reset_async([row["prompt"]], [row])
         call = {"id": "c", "type": "function"}
