@@ -31,7 +31,7 @@ track: "ft-hf"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Multi-turn RL with Lean compiler feedback: Goedel-Prover-V3 proves more program-correctness theorems"
+title: "Multi-turn RL for proving the correctness of Lean programs"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: "A Halo environment (competition/rl/lean_environment.py) lets the model submit a Lean 4 file, read the compiler errors and retry for up to 8 turns. Online GRPO with LoRA rank 32, trained only on theorems the base model proves in some of 8 attempts but not all. On 92 held-out theorems, 3 attempts each, the share of attempts proved goes from 48.2 to 59.4 percent."
