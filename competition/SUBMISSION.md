@@ -7,7 +7,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 - Track: ft-hf
 - Model: PrincetonPLI/Goedel-Prover-V3
-- Best-use tracks: none
+- Best-use tracks: modal
 - Team lead: @Ratipoka
 - Branch of the public fork that holds the final code: work
 
